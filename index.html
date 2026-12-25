@@ -1069,10 +1069,10 @@ canvas.chart-cv { width: 100%; display: block; border-radius: 12px; background: 
   // --- CORS 프록시 폴백 체인 ---
   const PROXIES = [
     { name: "corsproxy.io", make: u => "https://corsproxy.io/?url=" + encodeURIComponent(u), unwrap: t => t, timeout: 6000 },
-    { name: "allorigins/get", make: u => "https://api.allorigins.win/get?url=" + encodeURIComponent(u), unwrap: t => { const j = JSON.parse(t); return j.contents; }, timeout: 10000 },
-    { name: "allorigins/raw", make: u => "https://api.allorigins.win/raw?url=" + encodeURIComponent(u), unwrap: t => t, timeout: 10000 },
-    { name: "codetabs", make: u => "https://api.codetabs.com/v1/proxy/?quest=" + encodeURIComponent(u), unwrap: t => t, timeout: 8000 },
-    { name: "corsfix", make: u => "https://proxy.corsfix.com/?" + u, unwrap: t => t, timeout: 8000 }
+    { name: "allorigins/get", make: u => "https://api.allorigins.win/get?url=" + encodeURIComponent(u), unwrap: t => { const j = JSON.parse(t); return j.contents; }, timeout: 9000 },
+    { name: "allorigins/raw", make: u => "https://api.allorigins.win/raw?url=" + encodeURIComponent(u), unwrap: t => t, timeout: 9000 },
+    { name: "codetabs", make: u => "https://api.codetabs.com/v1/proxy/?quest=" + encodeURIComponent(u), unwrap: t => t, timeout: 7000 },
+    { name: "corsfix", make: u => "https://proxy.corsfix.com/?" + u, unwrap: t => t, timeout: 7000 }
   ];
   const proxyFailAt = PROXIES.map(() => 0);
   let proxyPref = -1;
@@ -1087,32 +1087,8 @@ canvas.chart-cv { width: 100%; display: block; border-radius: 12px; background: 
     } finally { clearTimeout(to); }
   }
 
-  // 여러 프록시 중 한 쌍을 동시에 보내 먼저 성공한 응답을 쓴다
-  function raceProxies(group, targetUrl) {
-    return new Promise((resolve, reject) => {
-      let pending = group.length, firstErr = null, done = false;
-      group.forEach(i => {
-        const p = PROXIES[i];
-        (async () => {
-          try {
-            const txt = await fetchTextTimeout(p.make(targetUrl), p.timeout);
-            const inner = p.unwrap(txt);
-            const j = typeof inner === "string" ? JSON.parse(inner) : inner;
-            if (done) return;
-            done = true;
-            resolve({ idx: i, json: j });
-          } catch (e) {
-            if (done) return;
-            proxyFailAt[i] = Date.now();
-            firstErr = firstErr || e;
-            pending--;
-            if (pending === 0) reject(firstErr);
-          }
-        })();
-      });
-    });
-  }
-
+  // 한 번에 하나씩 순서대로 시도한다(공개 프록시 부하·속도 제한을 피하기 위해).
+  // 성공한 프록시(proxyPref)를 다음 요청부터 우선 사용하고, 방금 실패한 프록시는 45초 뒤로 미룬다.
   async function proxyJson(targetUrl) {
     const now = Date.now();
     const fresh = PROXIES.map((p, i) => i).filter(i => now - proxyFailAt[i] >= 45000);
@@ -1121,13 +1097,17 @@ canvas.chart-cv { width: 100%; display: block; border-radius: 12px; background: 
     if (proxyPref >= 0) order.push(proxyPref);
     [...fresh, ...stale].forEach(i => { if (!order.includes(i)) order.push(i); });
     let lastErr = null;
-    for (let g = 0; g < order.length; g += 2) {
-      const group = order.slice(g, g + 2);
+    for (const i of order) {
+      const p = PROXIES[i];
       try {
-        const res = await raceProxies(group, targetUrl);
-        proxyPref = res.idx; proxyFailAt[res.idx] = 0;
-        return res.json;
-      } catch (e) { lastErr = e; }
+        const txt = await fetchTextTimeout(p.make(targetUrl), p.timeout);
+        const inner = p.unwrap(txt);
+        const j = typeof inner === "string" ? JSON.parse(inner) : inner;
+        proxyPref = i; proxyFailAt[i] = 0;
+        return j;
+      } catch (e) {
+        lastErr = e; proxyFailAt[i] = Date.now();
+      }
     }
     throw lastErr || new Error("proxy failed");
   }
@@ -1203,7 +1183,7 @@ canvas.chart-cv { width: 100%; display: block; border-radius: 12px; background: 
         setBadge("busy", `실시간 갱신 중… ${state.liveTried - queue.length}/${uniq.length}`);
       }
     };
-    const workers = Array.from({ length: Math.min(3, queue.length) }, () => runOne());
+    const workers = Array.from({ length: Math.min(2, queue.length) }, () => runOne());
     await Promise.all(workers);
     state.busy = false;
     if (btn) btn.disabled = false;
