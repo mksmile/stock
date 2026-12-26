@@ -1,0 +1,44 @@
+name: Update market data
+
+on:
+  schedule:
+    # 평일 정기 갱신 (UTC 기준)
+    # 06:50 UTC = 15:50 KST (월~금) — 국장 마감 직후
+    - cron: "50 6 * * 1-5"
+    # 22:10 UTC = 다음날 07:10 KST (화~토) — 미국장 마감 이후
+    - cron: "10 22 * * 1-5"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: update-market-data
+  cancel-in-progress: false
+
+jobs:
+  update:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Fetch 1y daily bars from Yahoo Finance
+        run: python3 scripts/update_data.py
+
+      - name: Commit and push data/market.json if changed
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add data/market.json
+          if git diff --cached --quiet; then
+            echo "No changes in data/market.json"
+          else
+            git commit -m "chore: update market data ($(TZ=Asia/Seoul date '+%Y-%m-%d %H:%M KST'))"
+            git push
+          fi
