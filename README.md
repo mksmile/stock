@@ -26,6 +26,15 @@
 | `scripts/update_data.py` | Yahoo Finance에서 일봉을 받아 `data/market.json` 생성 (429 등 오류 시 대체 소스 폴백) |
 | `.github/workflows/update-data.yml` | 평일 정기 + 수동 실행 데이터 갱신 |
 
+## 데이터 품질 규칙
+
+- Yahoo Chart 응답의 수정주가(`adjclose`) 비율을 OHLC 전체에 반영해 액면분할·배당락 왜곡을 줄입니다.
+- 날짜는 실행일 기준으로 동적 계산합니다(네이버 차트·Frankfurter·미 재무부 CSV).
+- 대체 소스(CoinGecko BTC·Frankfurter 환율·U.S. Treasury 10Y)처럼 종가만 있는 시리즈는 `close_only: true`로 표시하고, ATR·스토캐스틱은 가짜 고가/저가 대신 종가 기준으로 계산합니다.
+- 조회에 실패해 이전 데이터를 재사용한 종목은 `stale: true`와 마지막 봉 날짜 `as_of`를 남기며, 화면에 `데이터 지연`으로 표시합니다.
+- `NaN`·음수 가격·`high < low`·중복/역순 봉은 수집·파싱 단계에서 걸러내고, `market.json`은 임시 파일 작성→재검증→`os.replace()`로 원자적으로 교체합니다.
+- 결측 지표는 중립·안정 등 기본값으로 채우지 않고 `데이터 없음`/`판단 보류(데이터 부족)`로 표시합니다.
+
 ## 면책
 
 ※ 본 앱의 지표·신호는 공개 시세 기반의 투자 참고용 정보이며 투자 권유가 아닙니다.

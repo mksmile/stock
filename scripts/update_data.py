@@ -19,6 +19,7 @@ from __future__ import annotations
 import csv
 import io
 import json
+import math
 import os
 import sys
 import time
@@ -92,6 +93,41 @@ def http_json(url: str, timeout: int = 15):
     return json.loads(http_get(url, timeout=timeout).decode("utf-8", errors="ignore"))
 
 
+# 종가만 제공하는 대체 소스 — 고가/저가/시가가 종가와 같아도 실제 OHLC가 아니다.
+CLOSE_ONLY_SRCS = {"coingecko", "frankfurter", "treasury"}
+
+
+def _finite(x):
+    """숫자로 바꿀 수 있고 유한한 값이면 float, 아니면 None."""
+    try:
+        v = float(x)
+    except (TypeError, ValueError):
+        return None
+    return v if math.isfinite(v) else None
+
+
+def sanitize_bars(rows):
+    """NaN/None·음수 가격·high<low·날짜 중복/역순 봉을 걸러내고 날짜 오름차순으로 정렬한다."""
+    by_date = {}
+    for row in rows or []:
+        try:
+            d = row[0]
+            o, h, l, c = _finite(row[1]), _finite(row[2]), _finite(row[3]), _finite(row[4])
+            v = _finite(row[5]) if len(row) > 5 else 0.0
+        except (TypeError, IndexError):
+            continue
+        if not isinstance(d, str) or len(d) != 10 or d[4] != "-" or d[7] != "-":
+            continue
+        if None in (o, h, l, c) or min(o, h, l, c) <= 0:
+            continue
+        if h < l:
+            continue
+        if v is None or v < 0:
+            v = 0.0
+        by_date[d] = [d, round(o, 4), round(h, 4), round(l, 4), round(c, 4), int(round(v))]
+    return [by_date[d] for d in sorted(by_date)]
+
+
 # --------------------------------------------------------------------------
 # 1) Yahoo Finance (기본 소스)
 # --------------------------------------------------------------------------
@@ -134,29 +170,39 @@ def yahoo_chart(symbol: str):
 def parse_yahoo_chart(cd):
     meta = cd.get("meta") or {}
     ts_list = cd.get("timestamp") or []
-    q = ((cd.get("indicators") or {}).get("quote") or [{}])[0]
+    indicators = cd.get("indicators") or {}
+    q = (indicators.get("quote") or [{}])[0]
     os_ = q.get("open") or []
     hs = q.get("high") or []
     ls = q.get("low") or []
     cs = q.get("close") or []
     vs = q.get("volume") or []
+    adj = ((indicators.get("adjclose") or [{}])[0] or {}).get("adjclose") or []
     bars = []
     for i, ts in enumerate(ts_list):
         if i >= len(cs) or i >= len(os_) or i >= len(hs) or i >= len(ls):
             continue
-        o, h, l, c = os_[i], hs[i], ls[i], cs[i]
-        if o is None or h is None or l is None or c is None:
+        o, h, l, c = _finite(os_[i]), _finite(hs[i]), _finite(ls[i]), _finite(cs[i])
+        if None in (o, h, l, c) or min(o, h, l, c) <= 0 or h < l:
             continue
+        # 수정주가(adjclose)가 있으면 조정 비율을 OHLC 전체에 반영(액면분할·배당락 왜곡 방지)
+        av = _finite(adj[i]) if i < len(adj) else None
+        if av is not None and av > 0:
+            ratio = av / c
+            o, h, l, c = o * ratio, h * ratio, l * ratio, c * ratio
         dt = datetime.fromtimestamp(ts, tz=KST)
-        vol = vs[i] if i < len(vs) and vs[i] is not None else 0
+        vol = _finite(vs[i]) if i < len(vs) else None
+        if vol is None or vol < 0:
+            vol = 0.0
         bars.append([
             dt.strftime("%Y-%m-%d"),
-            round(float(o), 4),
-            round(float(h), 4),
-            round(float(l), 4),
-            round(float(c), 4),
-            int(round(float(vol))),
+            round(o, 4),
+            round(h, 4),
+            round(l, 4),
+            round(c, 4),
+            int(round(vol)),
         ])
+    bars = sanitize_bars(bars)
     out_meta = {
         "exchange": meta.get("fullExchangeName") or meta.get("exchangeName") or "",
         "currency": meta.get("currency") or "",
@@ -203,25 +249,34 @@ def naver_chart(defn):
 
 
 def _naver_fetch(path: str, market: str, currency: str):
-    q = "startDateTime=202512250000&endDateTime=202612260000"
+    # 실행일 기준 동적 기간(약 1년+ 여유) — 날짜 하드코딩 제거
+    now = datetime.now(KST)
+    start = (now - timedelta(days=400)).strftime("%Y%m%d0000")
+    end = now.strftime("%Y%m%d2359")
+    q = f"startDateTime={start}&endDateTime={end}"
     url = f"https://api.stock.naver.com/chart/{path}/day?{q}"
     raw = http_get(url, headers={"User-Agent": UA, "Accept": "application/json", "Referer": "https://m.stock.naver.com/"})
     items = json.loads(raw.decode("utf-8", errors="ignore"))
     bars = []
     for it in items or []:
         d = str(it.get("localDate") or "")
-        if len(d) != 8:
+        if len(d) != 8 or not d.isdigit():
             continue
-        c = it.get("closePrice")
-        if c is None:
+        c = _finite(it.get("closePrice"))
+        if c is None or c <= 0:
             continue
-        c = float(c)
-        o = float(it.get("openPrice") if it.get("openPrice") is not None else c)
-        h = float(it.get("highPrice") if it.get("highPrice") is not None else c)
-        l = float(it.get("lowPrice") if it.get("lowPrice") is not None else c)
-        v = int(float(it.get("accumulatedTradingVolume") or 0))
+        o = _finite(it.get("openPrice"))
+        h = _finite(it.get("highPrice"))
+        l = _finite(it.get("lowPrice"))
+        o = c if o is None or o <= 0 else o
+        h = c if h is None or h <= 0 else h
+        l = c if l is None or l <= 0 else l
+        if h < l:
+            continue
+        v = _finite(it.get("accumulatedTradingVolume"))
+        v = 0 if v is None or v < 0 else int(v)
         bars.append([f"{d[:4]}-{d[4:6]}-{d[6:]}", round(o, 4), round(h, 4), round(l, 4), round(c, 4), v])
-    bars.sort(key=lambda x: x[0])
+    bars = sanitize_bars(bars)
     return bars, {"exchange": "", "currency": currency, "shortName": ""}
 
 
@@ -230,27 +285,41 @@ def cg_btc_chart():
     j = http_json(url)
     by_day = {}
     for ms, price in j.get("prices") or []:
-        dt = datetime.fromtimestamp(ms / 1000, tz=KST).strftime("%Y-%m-%d")
-        by_day[dt] = round(float(price), 2)
-    bars = [[d, p, p, p, p, 0] for d, p in sorted(by_day.items())]
+        p = _finite(price)
+        if p is None or p <= 0:
+            continue
+        try:
+            dt = datetime.fromtimestamp(float(ms) / 1000, tz=KST).strftime("%Y-%m-%d")
+        except (TypeError, ValueError, OSError):
+            continue
+        by_day[dt] = round(p, 2)
+    bars = sanitize_bars([[d, p, p, p, p, 0] for d, p in sorted(by_day.items())])
     return bars, {"exchange": "CoinGecko", "currency": "USD", "shortName": "Bitcoin"}, "coingecko"
 
 
 def frankfurter_krw():
-    url = "https://api.frankfurter.dev/v1/2025-12-20..2026-12-26?base=USD&symbols=KRW"
+    # 실행일 기준 동적 기간(약 1년+ 여유)
+    now = datetime.now(KST)
+    start = (now - timedelta(days=400)).strftime("%Y-%m-%d")
+    end = now.strftime("%Y-%m-%d")
+    url = f"https://api.frankfurter.dev/v1/{start}..{end}?base=USD&symbols=KRW"
     j = http_json(url)
     rates = j.get("rates") or {}
     bars = []
     for d, r in sorted(rates.items()):
-        v = float(r["KRW"])
+        v = _finite((r or {}).get("KRW"))
+        if v is None or v <= 0:
+            continue
         bars.append([d, round(v, 2), round(v, 2), round(v, 2), round(v, 2), 0])
+    bars = sanitize_bars(bars)
     return bars, {"exchange": "ECB(Frankfurter)", "currency": "KRW", "shortName": "USD/KRW"}, "frankfurter"
 
 
 def treasury_tnx():
     """미 재무부 일별 국채 수익률(10 Yr) CSV → 1년치 종가."""
     rows = {}
-    for year in (2025, 2026):
+    now = datetime.now(KST)
+    for year in sorted({now.year - 1, now.year}):
         url = (
             "https://home.treasury.gov/resource-center/data-chart-center/interest-rates/"
             f"daily-treasury-rates.csv/{year}/all?type=daily_treasury_yield_curve"
@@ -265,16 +334,20 @@ def treasury_tnx():
                 continue
             try:
                 mo, da, yr = ds.split("/")
-                rows[f"{int(yr):04d}-{int(mo):02d}-{int(da):02d}"] = float(v)
+                fv = _finite(v)
+                if fv is None or fv <= 0:
+                    continue
+                rows[f"{int(yr):04d}-{int(mo):02d}-{int(da):02d}"] = fv
             except Exception:  # noqa: BLE001
                 continue
-    cutoff = (datetime.now(KST) - timedelta(days=372)).strftime("%Y-%m-%d")
+    cutoff = (now - timedelta(days=400)).strftime("%Y-%m-%d")
     bars = []
     for d in sorted(rows):
         if d < cutoff:
             continue
         v = rows[d]
         bars.append([d, v, v, v, v, 0])
+    bars = sanitize_bars(bars)
     return bars, {"exchange": "U.S. Treasury", "currency": "USD", "shortName": "US 10Y Yield"}, "treasury"
 
 
@@ -301,9 +374,13 @@ def build_symbol(defn):
     for _name, fn in sources:
         try:
             bars, meta, src = fn()
+            bars = sanitize_bars(bars)
             if len(bars) < 30:
                 raise RuntimeError(f"too few bars ({len(bars)})")
             bars = bars[-260:]
+            # 종가 전용 시리즈 여부: 대체 소스이거나 사실상 모든 봉의 고가=저가=종가인 경우
+            flat_cnt = sum(1 for b in bars if b[2] == b[3] == b[4])
+            close_only = (src in CLOSE_ONLY_SRCS) or (flat_cnt / len(bars) >= 0.9)
             return {
                 "symbol": sym,
                 "name": defn["name"],
@@ -314,6 +391,10 @@ def build_symbol(defn):
                 ),
                 "exchange": meta.get("exchange") or "",
                 "src": src,
+                "as_of": bars[-1][0],
+                "stale": False,
+                "close_only": close_only,
+                "fetched_at": datetime.now(KST).isoformat(timespec="seconds"),
                 "bars": bars,
             }
         except Exception as e:  # noqa: BLE001
@@ -336,6 +417,7 @@ def main():
     defs = [dict(x, kind="stock") for x in WATCHLIST] + list(MACRO)
     symbols = {}
     errors = []
+    stale_syms = []
 
     with ThreadPoolExecutor(max_workers=1) as ex:
         futs = {ex.submit(build_symbol, d): d for d in defs}
@@ -347,8 +429,17 @@ def main():
             except Exception as e:  # noqa: BLE001
                 errors.append(f"{sym}: {e}")
                 # 이전 캐시가 있으면 그대로 유지해 빈 화면을 막는다.
+                # 단, 지연 데이터임을 as_of/stale로 정확히 표시한다.
                 if sym in prev_symbols:
-                    symbols[sym] = prev_symbols[sym]
+                    reused = dict(prev_symbols[sym])
+                    prev_bars = sanitize_bars(reused.get("bars") or [])
+                    if len(prev_bars) >= 30:
+                        reused["bars"] = prev_bars[-260:]
+                        reused["as_of"] = reused["bars"][-1][0]
+                        reused["stale"] = True
+                        reused.setdefault("close_only", False)
+                        symbols[sym] = reused
+                        stale_syms.append(sym)
             time.sleep(0.25)
 
     # 순서 고정: 기본 12종목 → 매크로 9종
@@ -377,35 +468,69 @@ def main():
     data = {
         "generated_at": now.strftime("%Y-%m-%d %H:%M KST"),
         "generated_at_iso": now.isoformat(timespec="seconds"),
-        "source": "Yahoo Finance Chart API (range=1y, interval=1d)",
+        "source": "Yahoo Finance Chart API (range=1y, interval=1d, adjclose adjusted)",
         "fallback_sources": "Naver Finance chart / CoinGecko BTC / Frankfurter USDKRW / U.S. Treasury 10Y",
         "range": RANGE,
         "interval": INTERVAL,
         "sources": src_counts,
+        "stale_symbols": sorted(stale_syms),
         "counts": {
             "stocks": sum(1 for w in WATCHLIST if w["symbol"] in ordered),
             "macro": sum(1 for m in MACRO if m["symbol"] in ordered),
             "total": len(ordered),
+            "stale": len(stale_syms),
         },
         "watchlist": watchlist_out,
         "macro_keys": [m["symbol"] for m in MACRO],
         "symbols": ordered,
     }
+    if errors:
+        data["warnings"] = errors[:20]
 
-    os.makedirs(os.path.dirname(out_path), exist_ok=True)
-    with open(out_path, "w", encoding="utf-8") as f:
-        json.dump(data, f, ensure_ascii=False, separators=(",", ":"))
+    if data["counts"]["stocks"] < 12 or data["counts"]["macro"] < 9:
+        print("[update_data] incomplete data — 기존 market.json 유지", file=sys.stderr)
+        if errors:
+            print("[update_data] errors:", *errors, sep="\n  ", file=sys.stderr)
+        return 2
+
+    # 원자적 저장: 임시 파일에 쓰고 검증을 통과할 때만 os.replace()로 교체한다.
+    out_dir = os.path.dirname(out_path)
+    os.makedirs(out_dir, exist_ok=True)
+    tmp_path = os.path.join(out_dir, f".market.json.tmp.{os.getpid()}")
+    try:
+        with open(tmp_path, "w", encoding="utf-8") as f:
+            json.dump(data, f, ensure_ascii=False, separators=(",", ":"))
+            f.flush()
+            os.fsync(f.fileno())
+        with open(tmp_path, "r", encoding="utf-8") as f:
+            check = json.load(f)
+        if not isinstance(check.get("symbols"), dict):
+            raise ValueError("written market.json: symbols missing")
+        if check.get("counts", {}).get("total") != len(check["symbols"]):
+            raise ValueError("written market.json: counts mismatch")
+        for sym, s in check["symbols"].items():
+            sb = sanitize_bars(s.get("bars") or [])
+            if len(sb) < 30 or len(sb) != len(s.get("bars") or []):
+                raise ValueError(f"written bars invalid for {sym}")
+            if not s.get("as_of") or s.get("as_of") != sb[-1][0]:
+                raise ValueError(f"written as_of invalid for {sym}")
+        if check["counts"]["stocks"] < 12 or check["counts"]["macro"] < 9:
+            raise ValueError("written counts incomplete")
+        os.replace(tmp_path, out_path)
+    finally:
+        if os.path.exists(tmp_path):
+            try:
+                os.remove(tmp_path)
+            except OSError:
+                pass
     size = os.path.getsize(out_path)
     print(f"[update_data] saved {out_path} ({size:,} bytes)")
-    print(f"[update_data] stocks={data['counts']['stocks']} macro={data['counts']['macro']} total={data['counts']['total']} sources={src_counts}")
+    print(f"[update_data] stocks={data['counts']['stocks']} macro={data['counts']['macro']} total={data['counts']['total']} stale={len(stale_syms)} sources={src_counts}")
     for sym, s in ordered.items():
-        print(f"  - {sym:10s} {s['name']:14s} src={s.get('src','?'):10s} {len(s['bars'])} bars, last={s['bars'][-1][0]} close={s['bars'][-1][4]}")
+        flags = (" STALE" if s.get("stale") else "") + (" CLOSE_ONLY" if s.get("close_only") else "")
+        print(f"  - {sym:10s} {s['name']:14s} src={s.get('src','?'):10s} {len(s['bars'])} bars, as_of={s.get('as_of')} close={s['bars'][-1][4]}{flags}")
     if errors:
         print("[update_data] errors:", *errors, sep="\n  ")
-    # 12종목 + 9종목이 모두 없으면 실패로 처리
-    if data["counts"]["stocks"] < 12 or data["counts"]["macro"] < 9:
-        print("[update_data] incomplete data", file=sys.stderr)
-        return 2
     return 0
 
 
