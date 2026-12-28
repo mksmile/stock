@@ -54,6 +54,32 @@ WATCHLIST = [
     {"symbol": "QQQ", "name": "나스닥100 QQQ", "market": "US"},
 ]
 
+# 검색 시 바로 차트·시세를 볼 수 있도록 함께 캐시하는 주요 인기 종목 (기본 관심목록 칩에는 추가하지 않음)
+EXTRA_STOCKS = [
+    {"symbol": "035720.KS", "name": "카카오", "market": "KR"},
+    {"symbol": "323410.KS", "name": "카카오뱅크", "market": "KR"},
+    {"symbol": "000270.KS", "name": "기아", "market": "KR"},
+    {"symbol": "068270.KS", "name": "셀트리온", "market": "KR"},
+    {"symbol": "373220.KS", "name": "LG에너지솔루션", "market": "KR"},
+    {"symbol": "006400.KS", "name": "삼성SDI", "market": "KR"},
+    {"symbol": "105560.KS", "name": "KB금융", "market": "KR"},
+    {"symbol": "005490.KS", "name": "POSCO홀딩스", "market": "KR"},
+    {"symbol": "012450.KS", "name": "한화에어로스페이스", "market": "KR"},
+    {"symbol": "034020.KS", "name": "두산에너빌리티", "market": "KR"},
+    {"symbol": "086520.KQ", "name": "에코프로", "market": "KR"},
+    {"symbol": "069500.KS", "name": "KODEX 200", "market": "KR"},
+    {"symbol": "AMD", "name": "AMD", "market": "US"},
+    {"symbol": "PLTR", "name": "팔란티어 (PLTR)", "market": "US"},
+    {"symbol": "AVGO", "name": "브로드컴 (AVGO)", "market": "US"},
+    {"symbol": "META", "name": "메타 (META)", "market": "US"},
+    {"symbol": "NFLX", "name": "넷플릭스 (NFLX)", "market": "US"},
+    {"symbol": "TSM", "name": "TSMC (TSM)", "market": "US"},
+    {"symbol": "SPY", "name": "S&P500 SPY", "market": "US"},
+    {"symbol": "TQQQ", "name": "TQQQ", "market": "US"},
+    {"symbol": "SOXL", "name": "SOXL", "market": "US"},
+    {"symbol": "SCHD", "name": "SCHD", "market": "US"},
+]
+
 # 매크로·지수 9종
 MACRO = [
     {"symbol": "^KS11", "name": "코스피", "market": "KR", "currency": "KRW", "kind": "index"},
@@ -414,7 +440,7 @@ def main():
         except Exception:  # noqa: BLE001
             prev_symbols = {}
 
-    defs = [dict(x, kind="stock") for x in WATCHLIST] + list(MACRO)
+    defs = [dict(x, kind="stock") for x in WATCHLIST] + [dict(x, kind="stock") for x in EXTRA_STOCKS] + list(MACRO)
     symbols = {}
     errors = []
     stale_syms = []
@@ -531,7 +557,119 @@ def main():
         print(f"  - {sym:10s} {s['name']:14s} src={s.get('src','?'):10s} {len(s['bars'])} bars, as_of={s.get('as_of')} close={s['bars'][-1][4]}{flags}")
     if errors:
         print("[update_data] errors:", *errors, sep="\n  ")
+    try:
+        build_symbols_index(out_dir, now)
+    except Exception as e:  # noqa: BLE001
+        print(f"[update_data] symbols index skipped: {e}", file=sys.stderr)
     return 0
+
+
+US_ALIASES = {
+    "AAPL": "애플 Apple", "GOOGL": "알파벳 A 구글 Alphabet", "GOOG": "알파벳 C 구글 Alphabet",
+    "MSFT": "마이크로소프트 Microsoft", "NVDA": "엔비디아 Nvidia", "TSLA": "테슬라 Tesla",
+    "AMZN": "아마존 Amazon", "META": "메타 페이스북 Meta", "NFLX": "넷플릭스 Netflix",
+    "AMD": "AMD 에이엠디", "AVGO": "브로드컴 Broadcom", "PLTR": "팔란티어 Palantir",
+    "TSM": "TSMC 대만반도체", "ASML": "ASML 에이에스엠엘", "INTC": "인텔 Intel",
+    "QCOM": "퀄컴 Qualcomm", "MU": "마이크론 Micron", "ARM": "ARM 암홀딩스",
+    "BRK-B": "버크셔해서웨이 Berkshire", "JPM": "JP모건 JPMorgan", "V": "비자 Visa",
+    "LLY": "일라이릴리 Eli Lilly", "UNH": "유나이티드헬스", "COST": "코스트코 Costco",
+    "WMT": "월마트 Walmart", "KO": "코카콜라 Coca-Cola", "DIS": "디즈니 Disney",
+    "COIN": "코인베이스 Coinbase", "MSTR": "마이크로스트래티지 Strategy",
+    "QQQ": "나스닥100 QQQ Invesco", "SPY": "S&P500 SPY SPDR", "VOO": "VOO S&P500 Vanguard",
+    "IVV": "IVV S&P500 iShares", "TQQQ": "TQQQ 나스닥 3배 레버리지",
+    "SQQQ": "SQQQ 나스닥 3배 인버스", "SOXL": "SOXL 반도체 3배 레버리지",
+    "SOXX": "SOXX 반도체 ETF", "SMH": "SMH 반도체 ETF", "SCHD": "SCHD 미국배당 다우존스",
+    "TLT": "TLT 미국채 20년물", "GLD": "GLD 금 ETF", "DIA": "DIA 다우존스",
+}
+
+
+def build_symbols_index(out_dir: str, now: datetime) -> None:
+    """국내 전 종목(코스피·코스닥·ETF) + 미국 상장사/주요 ETF 검색 인덱스를 data/symbols.json에 저장한다."""
+    items: list[list[str]] = []
+    seen: set[str] = set()
+
+    def add_item(sym: str, name: str, market: str, exch: str) -> None:
+        if not sym or not name or sym in seen:
+            return
+        seen.add(sym)
+        items.append([sym, name, market, exch])
+
+    # 1. 기본 12종 + 추가 캐시 종목 우선 등록
+    for d in WATCHLIST + EXTRA_STOCKS:
+        add_item(d["symbol"], d["name"], d["market"], "KRX" if d["market"] == "KR" else "US")
+
+    # 2. 네이버 증권 코스피 · 코스닥 전 종목
+    for mkt, suffix in (("KOSPI", ".KS"), ("KOSDAQ", ".KQ")):
+        page = 1
+        while True:
+            url = f"https://m.stock.naver.com/api/stocks/marketValue/{mkt}?page={page}&pageSize=100"
+            req = urllib.request.Request(url, headers={"User-Agent": UA})
+            with urllib.request.urlopen(req, timeout=10) as r:
+                d = json.loads(r.read().decode("utf-8"))
+            stocks = d.get("stocks") or []
+            if not stocks:
+                break
+            for s in stocks:
+                code = str(s.get("itemCode") or "").strip()
+                name = str(s.get("stockName") or "").strip()
+                if code and name:
+                    add_item(code + suffix, name, "KR", mkt)
+            if len(stocks) < 100 or page >= 35:
+                break
+            page += 1
+
+    # 3. 네이버 증권 국내 ETF 전 종목
+    try:
+        req = urllib.request.Request("https://finance.naver.com/api/sise/etfItemList.nhn", headers={"User-Agent": UA})
+        with urllib.request.urlopen(req, timeout=10) as r:
+            d = json.loads(r.read().decode("cp949", "replace"))
+        for s in (d.get("result") or {}).get("etfItemList") or []:
+            code = str(s.get("itemcode") or "").strip()
+            name = str(s.get("itemname") or "").strip()
+            if code and name:
+                add_item(code + ".KS", name, "KR", "ETF")
+    except Exception as e:  # noqa: BLE001
+        print(f"[symbols] ETF fetch warn: {e}", file=sys.stderr)
+
+    # 4. 미국 주요 ETF/별칭
+    for sym, alias in US_ALIASES.items():
+        add_item(sym, alias, "US", "US")
+
+    # 5. SEC EDGAR 미국 상장사 전체 티커
+    try:
+        req = urllib.request.Request(
+            "https://www.sec.gov/files/company_tickers.json",
+            headers={"User-Agent": "StockTimingApp contact@example.com"},
+        )
+        with urllib.request.urlopen(req, timeout=12) as r:
+            sec = json.loads(r.read().decode("utf-8"))
+        for entry in sec.values():
+            tk = str(entry.get("ticker") or "").strip().upper()
+            title = str(entry.get("title") or "").strip()
+            if tk and title:
+                add_item(tk, title, "US", "US")
+    except Exception as e:  # noqa: BLE001
+        print(f"[symbols] SEC fetch warn: {e}", file=sys.stderr)
+
+    if len(items) < 1000:
+        raise RuntimeError(f"symbols count too small: {len(items)}")
+
+    sym_path = os.path.join(out_dir, "symbols.json")
+    tmp_path = os.path.join(out_dir, f".symbols.json.tmp.{os.getpid()}")
+    payload = {"updated": now.strftime("%Y-%m-%d %H:%M KST"), "count": len(items), "items": items}
+    try:
+        with open(tmp_path, "w", encoding="utf-8") as f:
+            json.dump(payload, f, ensure_ascii=False, separators=(",", ":"))
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp_path, sym_path)
+    finally:
+        if os.path.exists(tmp_path):
+            try:
+                os.remove(tmp_path)
+            except OSError:
+                pass
+    print(f"[update_data] saved {sym_path} ({len(items):,} symbols, {os.path.getsize(sym_path):,} bytes)")
 
 
 if __name__ == "__main__":
